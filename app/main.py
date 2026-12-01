@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from .models import PublishRequest, validate_team
 from .routing import Rule
 from .store import RuleStore
+from .upstream import BackendPoolManager
 
 _HOP_BY_HOP = frozenset(
     {
@@ -54,19 +55,24 @@ def _rule_dict(rule: Rule) -> dict:
     }
 
 
-def create_app(backends: dict[str, str] | None = None) -> FastAPI:
+def create_app(
+    backends: dict[str, str] | None = None,
+    client_factory=None,
+) -> FastAPI:
     backend_map = backends if backends is not None else load_backends()
-    store = RuleStore()
+    pools = BackendPoolManager(backend_map, client_factory=client_factory)
+    # 成功发布后在同一把发布锁内调整连接池，保证池状态不会落后于规则表。
+    store = RuleStore(on_commit=pools.apply_rules)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-            app.state.client = client
-            yield
+        yield
+        await pools.aclose()
 
     app = FastAPI(title="shared-domain GET proxy", lifespan=lifespan)
     app.state.store = store
     app.state.backends = backend_map
+    app.state.pools = pools
 
     # ---------------- 管理 API ----------------
 
@@ -86,6 +92,26 @@ def create_app(backends: dict[str, str] | None = None) -> FastAPI:
         rules = [r for r in table.rules if r.team == team]
         rules.sort(key=lambda r: (r.path, r.match.value))
         return {"team": team, "rules": [_rule_dict(r) for r in rules]}
+
+    @app.get("/__admin__/upstreams")
+    async def list_upstreams() -> dict:
+        """代理侧每个后端的连接池状态与生命周期事件（不含源站内部统计）。"""
+        return pools.snapshot()
+
+    @app.get("/__admin__/backends")
+    async def list_backends() -> dict:
+        """代理侧池状态 + 各样例后端自己统计的源站连接生命周期。"""
+        origin: dict[str, object] = {}
+        for name, base in backend_map.items():
+            try:
+                async with httpx.AsyncClient(timeout=2.0) as stats_client:
+                    resp = await stats_client.get(
+                        base + "/_stats", headers={"connection": "close"}
+                    )
+                origin[name] = resp.json()
+            except Exception as exc:  # 源站不可达时仍返回池状态
+                origin[name] = {"error": f"{type(exc).__name__}: {exc}"}
+        return {"pools": pools.snapshot(), "origin": origin}
 
     @app.put("/__admin__/teams/{team}/rules", status_code=200)
     async def publish(team: str, body: PublishRequest):
@@ -116,6 +142,7 @@ def create_app(backends: dict[str, str] | None = None) -> FastAPI:
         ]
         conflicts = await store.replace_team(team, rules)
         if conflicts:
+            # 发布被拒：规则表与所有连接池都保持原样，复用照常。
             return JSONResponse(
                 status_code=409,
                 content={
@@ -127,6 +154,8 @@ def create_app(backends: dict[str, str] | None = None) -> FastAPI:
                     "conflicts": conflicts,
                 },
             )
+        # 仅成功发布才会在锁内触发 on_commit 调整连接池：仍被引用的后端不动，
+        # 失去最后引用的按需回收。
         return {"status": "published", "team": team, "rules": len(rules)}
 
     # ---------------- GET 代理（兜底，注册在最后） ----------------
@@ -139,6 +168,9 @@ def create_app(backends: dict[str, str] | None = None) -> FastAPI:
             return JSONResponse(
                 status_code=404, content={"detail": "no route", "path": path}
             )
+        # 解析与取池之间没有 await：发布无法在这两步之间插进来，
+        # 因此“已选定后端”的请求一定继续用它当时对应的那一代连接池。
+        pool = pools.acquire(rule.backend)
         base = backend_map[rule.backend]
         query = request.url.query
         url = base + path + ("?" + query if query else "")
@@ -148,7 +180,7 @@ def create_app(backends: dict[str, str] | None = None) -> FastAPI:
             if k.lower() not in _SKIP_REQUEST_HEADERS
         }
         try:
-            upstream = await request.app.state.client.get(url, headers=headers)
+            upstream = await pool.client.get(url, headers=headers)
         except httpx.TimeoutException:
             return JSONResponse(
                 status_code=504,
@@ -159,6 +191,10 @@ def create_app(backends: dict[str, str] | None = None) -> FastAPI:
                 status_code=502,
                 content={"detail": "backend unreachable", "backend": rule.backend},
             )
+        finally:
+            # 成功或报错都在这里收尾；若是该后端最后一批在途请求且规则已撤下，
+            # 旧代池会在此刻关闭。
+            await pools.release(pool)
         resp = Response(content=upstream.content, status_code=upstream.status_code)
         raw = [
             (k.encode("latin-1"), v.encode("latin-1"))

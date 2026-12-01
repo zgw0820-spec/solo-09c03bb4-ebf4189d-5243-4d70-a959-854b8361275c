@@ -87,11 +87,15 @@ class RuleStore:
     def __init__(
         self,
         validate_hook: Callable[[str], Awaitable[None]] | None = None,
+        on_commit: Callable[[RouteTable], Awaitable[None]] | None = None,
     ) -> None:
         self._table = RouteTable(())
         self._lock = asyncio.Lock()
         # 测试钩子：在持锁校验前调用，用于验证“校验期间转发不受影响”。
         self._validate_hook = validate_hook
+        # 提交钩子：在持锁替换成功后调用（如按新表调整连接池），保证池状态
+        # 与规则表的提交顺序一致，并发成功发布不会让池落后于表。
+        self._on_commit = on_commit
 
     def snapshot(self) -> RouteTable:
         return self._table
@@ -122,4 +126,7 @@ class RuleStore:
             if conflicts:
                 return conflicts
             self._table = new_table
+            if self._on_commit is not None:
+                # 仍在发布锁内：池状态变更与表替换顺序一致。
+                await self._on_commit(new_table)
             return []
