@@ -1,0 +1,38 @@
+# 单域名 GET 代理 + 三个本地样例后端。
+# 后端不暴露端口，全部流量经代理 http://localhost:8080 进出。
+services:
+  proxy:
+    build: .
+    image: shared-domain-proxy:latest
+    ports:
+      - "8080:8000"
+    environment:
+      BACKENDS: >-
+        {"alpha": "http://backend-alpha:9001",
+         "beta":  "http://backend-beta:9002",
+         "gamma": "http://backend-gamma:9003"}
+    depends_on:
+      - backend-alpha
+      - backend-beta
+      - backend-gamma
+
+  backend-alpha:
+    image: shared-domain-proxy:latest
+    command: ["python", "/app/backends/sample_backend.py"]
+    environment:
+      BACKEND_NAME: alpha
+      PORT: "9001"
+
+  backend-beta:
+    image: shared-domain-proxy:latest
+    command: ["python", "/app/backends/sample_backend.py"]
+    environment:
+      BACKEND_NAME: beta
+      PORT: "9002"
+
+  backend-gamma:
+    image: shared-domain-proxy:latest
+    command: ["python", "/app/backends/sample_backend.py"]
+    environment:
+      BACKEND_NAME: gamma
+      PORT: "9003"
